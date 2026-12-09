@@ -14,6 +14,11 @@ RUN go mod download
 # Copiar o restante do código
 COPY . .
 
+# 4e: whatsmeow mais novo que o do go.mod (atualizado no build porque o proxy de módulos
+# não é acessível no ambiente de edição). Vazio = usa a versão do go.mod.
+ARG WHATSMEOW_REF=c9d56b97bb4c442a549805dc8421e097ad3f72f5
+RUN if [ -n "$WHATSMEOW_REF" ]; then go get go.mau.fi/whatsmeow@$WHATSMEOW_REF && go mod tidy; fi
+
 ARG VERSION=dev
 RUN CGO_ENABLED=1 go build -ldflags "-X main.version=${VERSION}" -o server ./cmd/evolution-go
 
