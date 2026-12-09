@@ -334,14 +334,9 @@ func (g *groupService) CreateGroup(data *CreateGroupStruct, instance *instance_m
 		return nil, err
 	}
 
-	var participants []types.JID
-	for _, participant := range data.Participants {
-		recipient, ok := utils.ParseJID(participant)
-		participants = append(participants, recipient)
-		if !ok {
-			g.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error validating message fields", instance.Id)
-			return nil, errors.New("invalid phone number")
-		}
+	participants, err := g.resolveParticipants4e(client, data.Participants, instance.Id)
+	if err != nil {
+		return nil, err
 	}
 
 	resp, err := client.CreateGroup(context.Background(), whatsmeow.ReqCreateGroup{
@@ -387,14 +382,9 @@ func (g *groupService) UpdateParticipant(data *AddParticipantStruct, instance *i
 		return err
 	}
 
-	var participants []types.JID
-	for _, participant := range data.Participants {
-		recipient, ok := utils.ParseJID(participant)
-		participants = append(participants, recipient)
-		if !ok {
-			g.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error validating message fields", instance.Id)
-			return errors.New("invalid phone number")
-		}
+	participants, err := g.resolveParticipants4e(client, data.Participants, instance.Id)
+	if err != nil {
+		return err
 	}
 
 	_, err = client.UpdateGroupParticipants(context.Background(), data.GroupJID, participants, data.Action)
@@ -620,14 +610,9 @@ func (g *groupService) UpdateGroupRequestParticipants(data *UpdateGroupRequestPa
 	}
 
 	// Parse participants JIDs
-	var participants []types.JID
-	for _, participant := range data.Participants {
-		participantJID, ok := utils.ParseJID(participant)
-		if !ok {
-			g.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error validating participant jid: %s", instance.Id, participant)
-			return nil, errors.New("invalid participant jid: " + participant)
-		}
-		participants = append(participants, participantJID)
+	participants, err := g.resolveParticipants4e(client, data.Participants, instance.Id)
+	if err != nil {
+		return nil, err
 	}
 
 	results, err := client.UpdateGroupRequestParticipants(context.Background(), recipient, participants, action)
@@ -638,6 +623,76 @@ func (g *groupService) UpdateGroupRequestParticipants(data *UpdateGroupRequestPa
 
 	g.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Successfully %sd %d participants", instance.Id, data.Action, len(participants))
 	return results, nil
+}
+
+// resolveParticipants4e (4engage) converte números de telefone no JID canônico
+// devolvido pelo WhatsApp (hoje normalmente um @lid). Enviar o participante como
+// <telefone>@s.whatsapp.net faz o WhatsApp ignorar o pedido de criar grupo ou
+// mexer em participantes ("info query timed out"). JIDs que já não são de
+// telefone (@lid etc.) passam como estão.
+func (g *groupService) resolveParticipants4e(client *whatsmeow.Client, raw []string, instanceId string) ([]types.JID, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("participants is required and cannot be empty")
+	}
+	log := g.loggerWrapper.GetLogger(instanceId)
+	result := make([]types.JID, len(raw))
+	phoneIdx := map[string][]int{}
+	var phones []string
+	for i, p := range raw {
+		p = strings.TrimSpace(p)
+		if strings.Contains(p, "@") && !strings.HasSuffix(p, "@"+types.DefaultUserServer) {
+			jid, err := types.ParseJID(p)
+			if err != nil || jid.User == "" {
+				return nil, errors.New("invalid participant jid: " + p)
+			}
+			result[i] = jid
+			continue
+		}
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, strings.Split(p, "@")[0])
+		if digits == "" {
+			return nil, errors.New("invalid phone number: " + p)
+		}
+		if _, seen := phoneIdx[digits]; !seen {
+			phones = append(phones, "+"+digits)
+		}
+		phoneIdx[digits] = append(phoneIdx[digits], i)
+	}
+	if len(phones) == 0 {
+		return result, nil
+	}
+	resp, err := client.IsOnWhatsApp(context.Background(), phones)
+	if err != nil {
+		log.LogError("[%s] resolveParticipants4e: IsOnWhatsApp falhou: %v", instanceId, err)
+		return nil, fmt.Errorf("failed to check participants on WhatsApp: %w", err)
+	}
+	found := map[string]types.JID{}
+	for _, r := range resp {
+		q := strings.TrimPrefix(strings.Split(r.Query, "@")[0], "+")
+		if r.IsIn && !r.JID.IsEmpty() {
+			found[q] = r.JID
+		}
+	}
+	var missing []string
+	for digits, idxs := range phoneIdx {
+		jid, ok := found[digits]
+		if !ok {
+			missing = append(missing, digits)
+			continue
+		}
+		for _, i := range idxs {
+			result[i] = jid
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("numbers not on WhatsApp: %s", strings.Join(missing, ", "))
+	}
+	log.LogInfo("[%s] resolveParticipants4e: %d participante(s) resolvido(s)", instanceId, len(raw))
+	return result, nil
 }
 
 func NewGroupService(
