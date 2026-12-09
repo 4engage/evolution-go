@@ -59,7 +59,13 @@ func (m *JIDValidationMiddleware) ValidateJIDFields(fieldNames ...string) gin.Ha
 		modified := false
 		for _, fieldName := range fieldNames {
 			if value, exists := requestData[fieldName]; exists {
-				if strValue, ok := value.(string); ok && strValue != "" {
+				strValue, isString := value.(string)
+				if !isString {
+					// 4engage: listas (ex.: "participants" em /group/participant) não são
+					// texto; antes caíam no erro "is required" abaixo. O service valida.
+					continue
+				}
+				if strValue != "" {
 					// Validate and normalize the JID
 					normalizedJID, err := utils.CreateJID(strValue)
 					if err != nil {
