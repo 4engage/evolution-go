@@ -1994,30 +1994,15 @@ func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.In
 				},
 			},
 		}
-		// 4e: imagem opcional no cabeçalho (antes só existia no formato antigo).
-		if data.ImageUrl != "" {
-			if resp, err := http.Get(data.ImageUrl); err == nil {
-				fileData, readErr := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				if readErr == nil {
-					if uploaded, upErr := client.Upload(context.Background(), fileData, whatsmeow.MediaImage); upErr == nil {
-						interactive.Header = &waE2E.InteractiveMessage_Header{
-							HasMediaAttachment: proto.Bool(true),
-							Media: &waE2E.InteractiveMessage_Header_ImageMessage{
-								ImageMessage: &waE2E.ImageMessage{
-									URL:           proto.String(uploaded.URL),
-									DirectPath:    proto.String(uploaded.DirectPath),
-									MediaKey:      uploaded.MediaKey,
-									Mimetype:      proto.String("image/jpeg"),
-									FileEncSHA256: uploaded.FileEncSHA256,
-									FileSHA256:    uploaded.FileSHA256,
-									FileLength:    proto.Uint64(uint64(len(fileData))),
-								},
-							},
-						}
-					}
-				}
+		// 4e: imagem/vídeo opcional no cabeçalho. Falha ao baixar/enviar a mídia
+		// agora retorna erro em vez de mandar a mensagem sem a imagem.
+		if data.ImageUrl != "" || data.VideoUrl != "" {
+			header, hErr := s.buttonMediaHeader4e(client, data.ImageUrl, data.VideoUrl)
+			if hErr != nil {
+				s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] /send/button: mídia do cabeçalho: %v", instance.Id, hErr)
+				return nil, hErr
 			}
+			interactive.Header = header
 		}
 		msg = wrapInteractive4e(interactive, data.Wrap4e, btnMsgSecret)
 		msgType = "InteractiveMessage"
@@ -2058,6 +2043,79 @@ func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.In
 	}
 
 	return message, nil
+}
+
+// buttonMediaHeader4e (4engage) baixa a imagem ou o vídeo do cabeçalho dos botões,
+// envia ao WhatsApp e monta o Header com mimetype real, dimensões e miniatura.
+func (s *sendService) buttonMediaHeader4e(client *whatsmeow.Client, imageUrl, videoUrl string) (*waE2E.InteractiveMessage_Header, error) {
+	url, kind := imageUrl, whatsmeow.MediaImage
+	if url == "" {
+		url, kind = videoUrl, whatsmeow.MediaVideo
+	}
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download header media: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("failed to download header media: HTTP %d", resp.StatusCode)
+	}
+	fileData, err := io.ReadAll(resp.Body)
+	if err != nil || len(fileData) == 0 {
+		return nil, fmt.Errorf("failed to read header media: %v", err)
+	}
+	mime := http.DetectContentType(fileData)
+	if kind == whatsmeow.MediaImage && !strings.HasPrefix(mime, "image/") {
+		return nil, fmt.Errorf("imageUrl did not return an image (got %s)", mime)
+	}
+	if kind == whatsmeow.MediaVideo && !strings.HasPrefix(mime, "video/") {
+		if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "video/") {
+			mime = strings.Split(ct, ";")[0]
+		} else {
+			return nil, fmt.Errorf("videoUrl did not return a video (got %s)", mime)
+		}
+	}
+	uploaded, err := client.Upload(context.Background(), fileData, kind)
+	if err != nil {
+		return nil, fmt.Errorf("failed to upload header media: %w", err)
+	}
+	if kind == whatsmeow.MediaVideo {
+		return &waE2E.InteractiveMessage_Header{
+			HasMediaAttachment: proto.Bool(true),
+			Media: &waE2E.InteractiveMessage_Header_VideoMessage{
+				VideoMessage: &waE2E.VideoMessage{
+					URL:           proto.String(uploaded.URL),
+					DirectPath:    proto.String(uploaded.DirectPath),
+					MediaKey:      uploaded.MediaKey,
+					Mimetype:      proto.String(mime),
+					FileEncSHA256: uploaded.FileEncSHA256,
+					FileSHA256:    uploaded.FileSHA256,
+					FileLength:    proto.Uint64(uint64(len(fileData))),
+				},
+			},
+		}, nil
+	}
+	img := &waE2E.ImageMessage{
+		URL:           proto.String(uploaded.URL),
+		DirectPath:    proto.String(uploaded.DirectPath),
+		MediaKey:      uploaded.MediaKey,
+		Mimetype:      proto.String(mime),
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    proto.Uint64(uint64(len(fileData))),
+	}
+	if cfg, _, cErr := image.DecodeConfig(bytes.NewReader(fileData)); cErr == nil {
+		img.Width = proto.Uint32(uint32(cfg.Width))
+		img.Height = proto.Uint32(uint32(cfg.Height))
+	}
+	if thumb := makeJPEGThumbnail(fileData, 72); thumb != nil {
+		img.JPEGThumbnail = thumb
+	}
+	return &waE2E.InteractiveMessage_Header{
+		HasMediaAttachment: proto.Bool(true),
+		Media:              &waE2E.InteractiveMessage_Header_ImageMessage{ImageMessage: img},
+	}, nil
 }
 
 func stringPointer(s string) *string {
