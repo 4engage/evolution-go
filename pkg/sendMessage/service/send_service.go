@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	_ "image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -2075,6 +2076,24 @@ func (s *sendService) buttonMediaHeader4e(client *whatsmeow.Client, imageUrl, vi
 		} else {
 			return nil, fmt.Errorf("videoUrl did not return a video (got %s)", mime)
 		}
+	}
+	// O WhatsApp só exibe JPEG/PNG como imagem; WebP e GIF viram JPEG.
+	if kind == whatsmeow.MediaImage && mime != "image/jpeg" && mime != "image/png" {
+		var decoded image.Image
+		var dErr error
+		if mime == "image/webp" {
+			decoded, dErr = webp.Decode(bytes.NewReader(fileData))
+		} else {
+			decoded, _, dErr = image.Decode(bytes.NewReader(fileData))
+		}
+		if dErr != nil {
+			return nil, fmt.Errorf("failed to convert %s header image to JPEG: %w", mime, dErr)
+		}
+		var buf bytes.Buffer
+		if eErr := jpeg.Encode(&buf, decoded, &jpeg.Options{Quality: 90}); eErr != nil {
+			return nil, fmt.Errorf("failed to convert %s header image to JPEG: %w", mime, eErr)
+		}
+		fileData, mime = buf.Bytes(), "image/jpeg"
 	}
 	uploaded, err := client.Upload(context.Background(), fileData, kind)
 	if err != nil {
